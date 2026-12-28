@@ -20,6 +20,7 @@ from voice.voice_agent import (
     get_latest_script,
     save_voiceover,
 )
+from youtube.upload_prep import create_upload_pack
 
 DOWNLOADS_DIR = Path.home() / "storage" / "downloads"
 
@@ -43,7 +44,7 @@ def ask_seconds(default: int = 30) -> int:
 def get_script_step() -> tuple[str, Path] | None:
     """Step 1: Generate a new Gemini script or reuse the latest saved script."""
     latest = get_latest_script()
-    print("\n[Step 1/4] Script")
+    print("\n[Step 1/5] Script")
     if latest:
         print(f"Latest saved script: {latest.name}")
         print("  1. Generate a new script with Gemini")
@@ -81,7 +82,7 @@ def get_script_step() -> tuple[str, Path] | None:
 
 def build_voice_step(script_text: str, script_path: Path) -> tuple[Path, Path | None, float] | None:
     """Step 2: Create MP3 voiceover and matching .srt captions."""
-    print("\n[Step 2/4] Voiceover + Subtitles")
+    print("\n[Step 2/5] Voiceover + Subtitles")
     spoken_text = extract_spoken_text(script_text)
     if not spoken_text:
         print("Could not find spoken HOOK/VOICEOVER lines in the script. Stopping.")
@@ -116,7 +117,7 @@ def build_video_step(
     output_stem: str,
 ) -> Path | None:
     """Step 3: Render the 9:16 vertical MP4 video."""
-    print("\n[Step 3/4] Render 9:16 Video")
+    print("\n[Step 3/5] Render 9:16 Video")
     VIDEO_DIR.mkdir(parents=True, exist_ok=True)
     IMAGES_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -204,25 +205,48 @@ def build_video_step(
     return output_path
 
 
-def copy_to_downloads_step(video_path: Path) -> None:
-    """Step 4: Optionally copy the finished MP4 to the phone's Downloads folder."""
-    print("\n[Step 4/4] Save to Downloads")
+def build_upload_prep_step(script_text: str, script_path: Path) -> Path:
+    """Step 4: Save copy-ready YouTube metadata and 9:16 scene image prompts."""
+    print("\n[Step 4/5] YouTube Upload Prep")
+    _, upload_path, meta = create_upload_pack(script_text, script_path)
+    scenes = meta["scenes"]
+    scene_count = len(scenes) if isinstance(scenes, list) else 0
+    print(f"Title: {meta['title']}")
+    print(f"Hashtags: {' '.join(meta['hashtags'])}")
+    print(f"Scene image prompts: {scene_count}")
+    print(f"Saved upload pack: {upload_path}")
+    return upload_path
+
+
+def copy_to_downloads_step(video_path: Path, upload_path: Path | None = None) -> None:
+    """Step 5: Optionally copy the finished MP4 and upload pack to phone Downloads."""
+    print("\n[Step 5/5] Save to Downloads")
     if not DOWNLOADS_DIR.is_dir():
         print("Downloads folder not linked yet (~/storage/downloads).")
         print("Run 'termux-setup-storage' once if you want auto-copy to Downloads.")
         return
 
+    label = (
+        f"{video_path.name} and {upload_path.name}"
+        if upload_path and upload_path.is_file()
+        else video_path.name
+    )
     ans = input(
-        f"Copy {video_path.name} to phone Downloads? (Enter=y, n=no): "
+        f"Copy {label} to phone Downloads? (Enter=y, n=no): "
     ).strip().lower() or "y"
     if ans == "n":
         print("Skipped copying to Downloads.")
         return
 
-    dest_path = DOWNLOADS_DIR / video_path.name
-    shutil.copyfile(video_path, dest_path)
-    size_kb = dest_path.stat().st_size / 1024
-    print(f"Copied to Downloads: {dest_path} ({size_kb:.1f} KB)")
+    dest_video = DOWNLOADS_DIR / video_path.name
+    shutil.copyfile(video_path, dest_video)
+    size_kb = dest_video.stat().st_size / 1024
+    print(f"Copied video: {dest_video} ({size_kb:.1f} KB)")
+
+    if upload_path and upload_path.is_file():
+        dest_upload = DOWNLOADS_DIR / upload_path.name
+        shutil.copyfile(upload_path, dest_upload)
+        print(f"Copied upload pack: {dest_upload}")
 
 
 def main() -> None:
@@ -247,8 +271,9 @@ def main() -> None:
         if not video_path:
             return
 
-        copy_to_downloads_step(video_path)
-        print("\nDone! Your 9:16 Short is ready.")
+        upload_path = build_upload_prep_step(script_text, script_path)
+        copy_to_downloads_step(video_path, upload_path=upload_path)
+        print("\nDone! Your 9:16 Short and upload pack are ready.")
     except KeyboardInterrupt:
         print("\nStopped by user.")
     except Exception as exc:

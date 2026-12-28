@@ -34,3 +34,6 @@ content/*.txt
 
 # Local scene images for slideshows
 storage/images/
+
+# Local upload prep files
+storage/uploads/
