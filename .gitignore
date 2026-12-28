@@ -27,3 +27,7 @@ __pycache__/
 
 # Generated text scripts
 content/*.txt
+
+# Generated subtitle files
+*.srt
+*.ass

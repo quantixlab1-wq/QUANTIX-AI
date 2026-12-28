@@ -93,17 +93,134 @@ def get_latest_script() -> Path | None:
     return scripts[-1] if scripts else None
 
 
+def format_srt_time(ticks: int) -> str:
+    """Convert edge-tts 100ns ticks into SRT time (HH:MM:SS,mmm)."""
+    total_ms = max(0, round(ticks / 10_000))
+    hours, rem = divmod(total_ms, 3_600_000)
+    minutes, rem = divmod(rem, 60_000)
+    seconds, ms = divmod(rem, 1_000)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d},{ms:03d}"
+
+
+def build_grouped_srt(
+    words: list[tuple[int, int, str]],
+    max_words: int = 4,
+    max_chars: int = 24,
+    pause_ticks: int = 3_500_000,
+) -> str:
+    """Group word timings into short 3-4 word YouTube Shorts captions."""
+    clean_words = [(off, dur, txt.strip()) for off, dur, txt in words if txt.strip()]
+    if not clean_words:
+        return ""
+
+    cues: list[tuple[int, int, str]] = []
+    group: list[tuple[int, int, str]] = []
+
+    def flush() -> None:
+        if not group:
+            return
+        start = group[0][0]
+        end = group[-1][0] + max(group[-1][1], 1_000_000)
+        caption = " ".join(item[2] for item in group)
+        cues.append((start, end, caption))
+        group.clear()
+
+    for off, dur, txt in clean_words:
+        if group:
+            prev_end = group[-1][0] + max(group[-1][1], 0)
+            gap = off - prev_end
+            new_len = sum(len(item[2]) for item in group) + len(group) + len(txt)
+            if gap >= pause_ticks or len(group) >= max_words or new_len > max_chars:
+                flush()
+        group.append((off, dur, txt))
+        if txt.endswith((".", "!", "?", ";")):
+            flush()
+    flush()
+
+    blocks: list[str] = []
+    for idx, (start, end, caption) in enumerate(cues, start=1):
+        if idx < len(cues):
+            next_start = cues[idx][0]
+            if next_start > start and end > next_start:
+                end = next_start
+        if end <= start:
+            end = start + 1_000_000
+        blocks.append(
+            f"{idx}\n{format_srt_time(start)} --> {format_srt_time(end)}\n{caption}\n"
+        )
+    return "\n".join(blocks).strip() + ("\n" if blocks else "")
+
+
+async def _stream_audio_and_subs(
+    text: str,
+    output_path: Path,
+    voice: str,
+    rate: str,
+    boundary: str,
+) -> tuple[list[tuple[int, int, str]], str]:
+    """Stream MP3 audio and collect word/sentence timing events."""
+    communicate = edge_tts.Communicate(
+        text=text,
+        voice=voice,
+        rate=rate,
+        boundary=boundary,
+    )
+    submaker = edge_tts.SubMaker()
+    words: list[tuple[int, int, str]] = []
+
+    with output_path.open("wb") as audio_file:
+        async for chunk in communicate.stream():
+            ctype = chunk.get("type")
+            if ctype == "audio":
+                audio_file.write(chunk["data"])
+            elif ctype == "WordBoundary":
+                words.append((
+                    int(chunk.get("offset", 0)),
+                    int(chunk.get("duration", 0)),
+                    str(chunk.get("text", "")),
+                ))
+            elif ctype == "SentenceBoundary":
+                submaker.feed(chunk)
+
+    return words, submaker.get_srt()
+
+
 async def save_voiceover(
     text: str,
     output_path: Path,
     voice: str,
     rate: str = "+0%",
-) -> Path:
-    """Generate an MP3 file from text using edge-tts."""
+) -> tuple[Path, Path | None]:
+    """Generate an MP3 file and matching .srt subtitles using edge-tts."""
     VOICE_DIR.mkdir(parents=True, exist_ok=True)
-    communicate = edge_tts.Communicate(text=text, voice=voice, rate=rate)
-    await communicate.save(str(output_path))
-    return output_path
+    words, fallback_srt = await _stream_audio_and_subs(
+        text=text,
+        output_path=output_path,
+        voice=voice,
+        rate=rate,
+        boundary="WordBoundary",
+    )
+
+    srt_text = build_grouped_srt(words) if words else fallback_srt.strip()
+    if not srt_text:
+        print("No word timing returned; retrying once with sentence subtitles...")
+        _, fallback_srt = await _stream_audio_and_subs(
+            text=text,
+            output_path=output_path,
+            voice=voice,
+            rate=rate,
+            boundary="SentenceBoundary",
+        )
+        srt_text = fallback_srt.strip()
+
+    srt_path: Path | None = None
+    if srt_text:
+        srt_path = output_path.with_suffix(".srt")
+        if not srt_text.endswith("\n"):
+            srt_text += "\n"
+        srt_path.write_text(srt_text, encoding="utf-8")
+
+    return output_path, srt_path
 
 
 def choose_voice() -> str:
@@ -150,12 +267,18 @@ def main() -> None:
     print("---------------------")
 
     voice = choose_voice()
-    print(f"\nGenerating MP3 with {voice}...")
-    asyncio.run(save_voiceover(text=spoken_text, output_path=output_path, voice=voice))
+    print(f"\nGenerating MP3 + subtitles with {voice}...")
+    output_path, srt_path = asyncio.run(
+        save_voiceover(text=spoken_text, output_path=output_path, voice=voice)
+    )
 
     size_kb = output_path.stat().st_size / 1024
-    print(f"Saved safely to: {output_path}")
-    print(f"File size: {size_kb:.1f} KB")
+    print(f"Saved audio safely to: {output_path}")
+    print(f"Audio file size: {size_kb:.1f} KB")
+    if srt_path:
+        print(f"Saved subtitles safely to: {srt_path}")
+    else:
+        print("Warning: No subtitle timings were returned for this voice.")
 
 
 if __name__ == "__main__":
