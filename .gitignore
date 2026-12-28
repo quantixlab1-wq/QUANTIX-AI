@@ -31,3 +31,6 @@ content/*.txt
 # Generated subtitle files
 *.srt
 *.ass
+
+# Local scene images for slideshows
+storage/images/

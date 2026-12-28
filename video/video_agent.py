@@ -1,3 +1,4 @@
+import math
 from pathlib import Path
 import re
 import subprocess
@@ -5,7 +6,9 @@ import subprocess
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 VOICE_DIR = PROJECT_ROOT / "voice"
 VIDEO_DIR = PROJECT_ROOT / "video"
+IMAGES_DIR = PROJECT_ROOT / "storage" / "images"
 SYSTEM_FONTS_DIR = Path("/system/fonts")
+SUPPORTED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 
 BG_COLORS = {
     "1": ("0x0B3D91", "Ocean Blue"),
@@ -21,6 +24,23 @@ def get_latest_audio() -> Path | None:
         return None
     files = sorted(VOICE_DIR.glob("*.mp3"))
     return files[-1] if files else None
+
+
+def _natural_sort_key(path: Path) -> list[tuple[int, int | str]]:
+    """Sort filenames naturally so scene2.jpg comes before scene10.jpg."""
+    parts = re.split(r"(\d+)", path.name.lower())
+    return [(0, int(part)) if part.isdigit() else (1, part) for part in parts]
+
+
+def get_images_from_dir(image_dir: Path) -> list[Path]:
+    """Find supported scene images inside a folder in natural filename order."""
+    if not image_dir.is_dir():
+        return []
+    images = [
+        p for p in image_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in SUPPORTED_IMAGE_EXTS
+    ]
+    return sorted(images, key=_natural_sort_key)
 
 
 def get_audio_duration(audio_path: Path) -> float:
@@ -146,13 +166,13 @@ def build_video_from_color(
         "ffmpeg", "-y",
         "-f", "lavfi",
         "-i", f"color=c={bg_color}:s=1080x1920:r=30:d={duration + 0.5:.3f}",
-        "-i", str(audio_path),
+        "-i", str(audio_path.resolve()),
         "-vf", ",".join(vf_parts),
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
         "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
         "-movflags", "+faststart",
         "-shortest",
-        str(output_path),
+        str(output_path.resolve()),
     ]
     try:
         run_ffmpeg(cmd, cwd=VIDEO_DIR if tmp_ass else None)
@@ -180,15 +200,102 @@ def build_video_from_image(
     cmd = [
         "ffmpeg", "-y",
         "-loop", "1", "-framerate", "30",
-        "-i", str(image_path),
-        "-i", str(audio_path),
+        "-i", str(image_path.resolve()),
+        "-i", str(audio_path.resolve()),
         "-vf", ",".join(vf_parts),
         "-c:v", "libx264", "-tune", "stillimage", "-preset", "veryfast", "-crf", "23",
         "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
         "-movflags", "+faststart",
         "-shortest",
-        str(output_path),
+        str(output_path.resolve()),
     ]
+    try:
+        run_ffmpeg(cmd, cwd=VIDEO_DIR if tmp_ass else None)
+    finally:
+        if tmp_ass and tmp_ass.exists():
+            tmp_ass.unlink()
+
+
+def build_video_from_slideshow(
+    audio_path: Path,
+    image_paths: list[Path],
+    output_path: Path,
+    duration: float,
+    srt_path: Path | None = None,
+    motion: bool = True,
+) -> None:
+    """Create a 1080x1920 vertical MP4 slideshow from multiple images and MP3 audio."""
+    if not image_paths:
+        raise ValueError("At least one image is required for a slideshow.")
+
+    fps = 30
+    count = len(image_paths)
+    total_frames = max(count, math.ceil((duration + 0.5) * fps))
+    base_frames = total_frames // count
+    extra_frames = total_frames % count
+
+    sub_filter, tmp_ass = _prepare_sub_filter(srt_path)
+    cmd = ["ffmpeg", "-y"]
+    filter_parts: list[str] = []
+    video_labels: list[str] = []
+
+    for idx, img_path in enumerate(image_paths):
+        frames = base_frames + (1 if idx < extra_frames else 0)
+        cmd.extend(["-i", str(img_path.resolve())])
+        label = f"v{idx}"
+        video_labels.append(f"[{label}]")
+
+        if motion and frames > 1:
+            if idx % 2 == 0:
+                zoom_expr = f"min(1.08,1+0.08*on/{frames})"
+            else:
+                zoom_expr = f"max(1.0,1.08-0.08*on/{frames})"
+            branch = (
+                f"[{idx}:v]"
+                f"trim=end_frame=1,"
+                f"scale=1620:2880:force_original_aspect_ratio=increase,"
+                f"crop=1620:2880,setsar=1,"
+                f"zoompan=z='{zoom_expr}':"
+                f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+                f"d={frames}:s=1080x1920:fps={fps},"
+                f"format=yuv420p,setsar=1[{label}]"
+            )
+        else:
+            branch = (
+                f"[{idx}:v]"
+                f"trim=end_frame=1,"
+                f"scale=1080:1920:force_original_aspect_ratio=increase,"
+                f"crop=1080:1920,setsar=1,format=yuv420p,"
+                f"loop=loop={frames - 1}:size=1:start=0,"
+                f"settb=1/{fps},setpts=N,fps={fps}[{label}]"
+            )
+        filter_parts.append(branch)
+
+    audio_idx = count
+    cmd.extend(["-i", str(audio_path.resolve())])
+
+    if count == 1:
+        tail_in = video_labels[0]
+        tail_steps: list[str] = []
+    else:
+        tail_in = "".join(video_labels)
+        tail_steps = [f"concat=n={count}:v=1:a=0"]
+
+    if sub_filter:
+        tail_steps.append(sub_filter)
+    tail_steps.append("format=yuv420p")
+    filter_parts.append(f"{tail_in}{','.join(tail_steps)}[vout]")
+
+    cmd.extend([
+        "-filter_complex", ";".join(filter_parts),
+        "-map", "[vout]",
+        "-map", f"{audio_idx}:a",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
+        "-movflags", "+faststart",
+        "-shortest",
+        str(output_path.resolve()),
+    ])
     try:
         run_ffmpeg(cmd, cwd=VIDEO_DIR if tmp_ass else None)
     finally:
@@ -222,13 +329,14 @@ def main() -> None:
     print("\nChoose background type:")
     print("  1. Solid color (fast test, no image needed)")
     print("  2. One image file (auto-fitted to 9:16)")
+    print("  3. Multi-image slideshow (folder of images, auto-timed)")
     mode = input("Option (press Enter for 1): ").strip() or "1"
 
     output_path = VIDEO_DIR / f"{audio_path.stem}.mp4"
     sub_label = " + subtitles" if srt_path else ""
 
     if mode == "2":
-        raw_img = input("Enter image path (e.g. storage/turtle.jpg): ")
+        raw_img = input("Enter image path (e.g. storage/images/01.jpg): ")
         raw_img = raw_img.strip().strip('"').strip("'")
         image_path = Path(raw_img).expanduser()
         if not raw_img or not image_path.is_file():
@@ -236,6 +344,44 @@ def main() -> None:
             return
         print(f"\nRendering 9:16 MP4 from image + audio{sub_label}...")
         build_video_from_image(audio_path, image_path, output_path, srt_path=srt_path)
+    elif mode == "3":
+        IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+        raw_dir = input(
+            "Enter image folder path (press Enter for storage/images): "
+        ).strip().strip('"').strip("'")
+        image_dir = Path(raw_dir).expanduser() if raw_dir else IMAGES_DIR
+        images = get_images_from_dir(image_dir)
+        if not images:
+            print(f"No images (.jpg, .jpeg, .png, .webp) found in: {image_dir}")
+            print("Put 2 or more scene images in storage/images/ and run again.")
+            return
+        max_slides = max(1, int(duration * 2))
+        if len(images) > max_slides:
+            print(
+                f"Too many images ({len(images)}) for {duration:.2f} sec audio "
+                f"(max {max_slides} images so each slide lasts at least 0.5 sec)."
+            )
+            return
+
+        per_slide = duration / len(images)
+        print(f"\nFound {len(images)} images (~{per_slide:.2f} sec each):")
+        for idx, img in enumerate(images, start=1):
+            print(f"  {idx}. {img.name}")
+
+        motion_input = input(
+            "\nAdd gentle zoom motion? (Enter=y, n=static): "
+        ).strip().lower() or "y"
+        use_motion = motion_input != "n"
+        motion_label = " + zoom" if use_motion else ""
+        print(f"\nRendering 9:16 slideshow ({len(images)} images){motion_label} + audio{sub_label}...")
+        build_video_from_slideshow(
+            audio_path,
+            images,
+            output_path,
+            duration,
+            srt_path=srt_path,
+            motion=use_motion,
+        )
     else:
         print("\nChoose background color:")
         for key, (_, label) in BG_COLORS.items():
