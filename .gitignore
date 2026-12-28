@@ -24,3 +24,6 @@ __pycache__/
 # Editor and OS files
 .DS_Store
 .vscode/
+
+# Generated text scripts
+content/*.txt
